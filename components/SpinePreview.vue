@@ -213,6 +213,76 @@ function hitTestCharacter(x, y) {
     && worldY >= offset.y && worldY <= offset.y + size.y
 }
 
+
+const inspectorEnabled = ref(false)
+const inspectorResult = ref(null)
+
+function pointInTriangle(px, py, ax, ay, bx, by, cx, cy) {
+  const d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+  if (Math.abs(d) < 1e-8) return false
+  const a = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / d
+  const b = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / d
+  const c = 1 - a - b
+  return a >= 0 && b >= 0 && c >= 0
+}
+
+function inspectSpinePoint(clientX, clientY) {
+  const instance = player
+  const skeleton = instance?.skeleton
+  const canvas = instance?.canvas || hostEl.value?.querySelector('canvas')
+  const camera = instance?.sceneRenderer?.camera
+  if (!skeleton || !canvas || !camera) return null
+  const rect = canvas.getBoundingClientRect()
+  if (!rect.width || !rect.height) return null
+  const nx = (clientX - rect.left) / rect.width
+  const ny = (clientY - rect.top) / rect.height
+  const worldX = (nx * 2 - 1) * (camera.viewportWidth / 2) * camera.zoom + camera.position.x
+  const worldY = (1 - ny * 2) * (camera.viewportHeight / 2) * camera.zoom + camera.position.y
+  const drawOrder = skeleton.drawOrder || []
+  for (let i = drawOrder.length - 1; i >= 0; i--) {
+    const slot = drawOrder[i]
+    if (!slot?.bone?.active || (slot.color && slot.color.a <= 0)) continue
+    const attachment = slot.getAttachment?.()
+    if (!attachment || (attachment.color && attachment.color.a <= 0) || typeof attachment.computeWorldVertices !== 'function') continue
+    const mesh = Number.isFinite(attachment.worldVerticesLength) && attachment.worldVerticesLength > 0
+      && attachment.triangles?.length
+    const vertexCount = mesh ? attachment.worldVerticesLength / 2 : 4
+    const vertices = new Float32Array(vertexCount * 2)
+    try {
+      if (mesh) attachment.computeWorldVertices(slot, 0, attachment.worldVerticesLength, vertices, 0, 2)
+      else attachment.computeWorldVertices(slot, vertices, 0, 2)
+    } catch { continue }
+    let hit = false
+    if (mesh) {
+      const triangles = attachment.triangles
+      for (let t = 0; t < triangles.length; t += 3) {
+        const a = triangles[t] * 2, b = triangles[t + 1] * 2, c = triangles[t + 2] * 2
+        if (pointInTriangle(worldX, worldY, vertices[a], vertices[a + 1], vertices[b], vertices[b + 1], vertices[c], vertices[c + 1])) { hit = true; break }
+      }
+    } else {
+      hit = pointInTriangle(worldX, worldY, vertices[0], vertices[1], vertices[2], vertices[3], vertices[4], vertices[5])
+        || pointInTriangle(worldX, worldY, vertices[0], vertices[1], vertices[4], vertices[5], vertices[6], vertices[7])
+    }
+    if (hit) return {
+      slot: slot.data?.name || '(unnamed slot)',
+      bone: slot.bone?.data?.name || '(unnamed bone)',
+      attachment: attachment.name || attachment.path || '(unnamed attachment)',
+      type: mesh ? 'Mesh' : 'Region',
+      world: { x: Number(worldX.toFixed(2)), y: Number(worldY.toFixed(2)) },
+      screen: { x: Math.round(clientX - rect.left), y: Math.round(clientY - rect.top) },
+      drawOrder: i,
+    }
+  }
+  return { slot: 'No attachment hit', bone: '—', attachment: '—', type: '—',
+    world: { x: Number(worldX.toFixed(2)), y: Number(worldY.toFixed(2)) },
+    screen: { x: Math.round(clientX - rect.left), y: Math.round(clientY - rect.top) } }
+}
+
+function onInspectorPointerUp(event) {
+  if (!inspectorEnabled.value || event.button !== 0) return
+  inspectorResult.value = inspectSpinePoint(event.clientX, event.clientY)
+}
+
 function dropClickTracker() {
   window.removeEventListener('pointermove', onClickMove, true)
   window.removeEventListener('pointerup', onClickUp, true)
@@ -1751,7 +1821,7 @@ function endImageTransform() {
   window.removeEventListener('pointermove', moveImageTransform)
 }
 
-defineExpose({ seek, zoomIn, zoomOut, resetView, setLayerVisible, setAllLayersVisible, saveScreenshot, exportAnimation })
+defineExpose({ seek, zoomIn, zoomOut, resetView, setLayerVisible, setAllLayersVisible, saveScreenshot, exportAnimation, getSpinePlayer: () => player })
 
 onMounted(() => {
   document.addEventListener('pointerdown', handlePreviewPointerDown, true)
@@ -1784,7 +1854,25 @@ onBeforeUnmount(() => {
         :style="{ left: backgroundImageRect.x + '%', top: backgroundImageRect.y + '%', width: backgroundImageRect.width + '%', height: backgroundImageRect.height + '%' }"
         draggable="false" />
     </div>
-    <div ref="hostEl" data-spine-preview-host class="spine-preview-host"></div>
+    <div ref="hostEl" data-spine-preview-host class="spine-preview-host" @pointerup.capture="onInspectorPointerUp"></div>
+    <div class="spine-inspector">
+      <button type="button" class="preview-tool-button" :class="{ active: inspectorEnabled }" @click="inspectorEnabled = !inspectorEnabled; inspectorResult = null">
+        {{ inspectorEnabled ? 'INSPECTOR ON' : 'CLICK INSPECTOR' }}
+      </button>
+      <div v-if="inspectorEnabled" class="spine-inspector-panel">
+        <strong>Spine Click Inspector</strong>
+        <template v-if="inspectorResult">
+          <div>Slot: <b>{{ inspectorResult.slot }}</b></div>
+          <div>Bone: <b>{{ inspectorResult.bone }}</b></div>
+          <div>Attachment: <b>{{ inspectorResult.attachment }}</b></div>
+          <div>Type: {{ inspectorResult.type }}</div>
+          <div>Screen: {{ inspectorResult.screen.x }}, {{ inspectorResult.screen.y }}</div>
+          <div>World: {{ inspectorResult.world.x }}, {{ inspectorResult.world.y }}</div>
+          <div v-if="inspectorResult.drawOrder !== undefined">Draw order: {{ inspectorResult.drawOrder }}</div>
+        </template>
+        <div v-else>Click a visible character part</div>
+      </div>
+    </div>
     <div v-if="backgroundImage && backgroundImageEditMode" class="preview-image-controls">
       <div class="preview-image-outline" :style="{ left: backgroundImageRect.x + '%', top: backgroundImageRect.y + '%', width: backgroundImageRect.width + '%', height: backgroundImageRect.height + '%' }" @pointerdown="beginImageTransform($event, 'move')" @wheel.prevent.stop="zoomBackgroundImage">
         <button v-for="handle in ['nw','ne','sw','se']" :key="handle" type="button" class="preview-image-handle" :class="handle" :aria-label="t('Resize background image from') + ' ' + handle" @pointerdown.stop="beginImageTransform($event, handle)" />
@@ -1886,7 +1974,7 @@ onBeforeUnmount(() => {
 .preview-image-handle.sw { left:-9px; bottom:-9px; cursor:nesw-resize; }
 .preview-image-handle.se { right:-9px; bottom:-9px; cursor:nwse-resize; }
 .preview-image-instructions { position:absolute; z-index:3; left:50%; bottom:12px; transform:translateX(-50%); padding:7px 10px; border:1px solid #ffffff55; border-radius:5px; background:#17141dcc; color:#fff; font-size:10px; font-weight:700; letter-spacing:.35px; white-space:nowrap; pointer-events:none; }
-.preview-background-tools { position:absolute; z-index:8; top:12px; right:12px; display:flex; gap:6px; align-items:center; }
+.spine-inspector { position:absolute; z-index:14; top:50px; right:12px; display:grid; justify-items:end; gap:6px; pointer-events:auto; }\n.spine-inspector-panel { min-width:210px; max-width:280px; padding:10px 12px; border:1px solid #594873; border-radius:7px; background:#17141fee; color:#eee8f6; font:11px/1.6 'DM Sans',sans-serif; box-shadow:0 8px 24px #0008; overflow-wrap:anywhere; }\n.spine-inspector-panel strong { display:block; margin-bottom:5px; color:#cbb3f1; }\n.spine-inspector-panel b { color:#fff; }\n.preview-background-tools { position:absolute; z-index:8; top:12px; right:12px; display:flex; gap:6px; align-items:center; }
 .preview-tool-button { min-height:30px; padding:0 9px; border:1px solid #393642; border-radius:6px; background:#1b1922ef; color:#e5d9f5; font:700 9px 'DM Sans',sans-serif; letter-spacing:.45px; cursor:pointer; transition:background-color .16s ease,border-color .16s ease,color .16s ease; }
 .preview-tool-button:hover { border-color:#b59ae8; background:#392d4d; color:#fff; }
 .preview-tool-button.active,
