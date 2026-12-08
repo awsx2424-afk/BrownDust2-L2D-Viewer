@@ -1,10 +1,11 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, provide, ref } from 'vue'
-import SpinePreview from './components/SpinePreview.vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import characterRegistry from './src/data/character-list.json'
 import characterIcons from './src/utils/charIcons.js'
 import cutsceneMappings from './src/data/cutscene-mappings.json'
 import illustSpecialRegistry from './src/data/illust-special-list.json'
+
+const SpinePreview = defineAsyncComponent(() => import('./components/SpinePreview.vue'))
 
 const accessoryRegistry = [
   { id: '1006', asset: 'avatarbodyaccessory_1006' },
@@ -17,7 +18,7 @@ import {
   Clapperboard, CloudUpload, Command, Download, Expand,
   Eye, EyeOff, Film, FolderOpen, Gem, Heart, FileText, Image, Layers3, Minimize2, Minus,
   Pause, Play, Plus, RotateCcw, Search, Settings2, SlidersHorizontal,
-  Sparkles, TicketPercent, Volume2, WandSparkles, X
+  Sparkles, TicketPercent, Volume2, WandSparkles, X, ExternalLink
 } from 'lucide-vue-next'
 
 const uiRu = {
@@ -51,6 +52,12 @@ const desktopLanguageMenuRef = ref(null);
 function setLocale(value) { locale.value = value === 'ru' ? 'ru' : 'en'; document.documentElement.lang = locale.value; try { window.localStorage.setItem('browndust2-l2d-viewer-locale', locale.value) } catch {  } languageMenuOpen.value = false; }
 
 const activeTab = ref('viewer')
+const isCatalogPopout = new URLSearchParams(window.location.search).has('catalog-popout')
+const catalogSessionKey = 'browndust2-l2d-viewer-catalog-session'
+const catalogChannel = typeof window !== 'undefined' && 'BroadcastChannel' in window ? new BroadcastChannel(catalogSessionKey) : null
+let catalogPopoutWindow = null
+let applyingCatalogState = false
+let lastCatalogStateMessage = ''
 const mobilePanel = ref('')
 const changelogOpen = ref(false)
 const couponModalOpen = ref(false)
@@ -379,6 +386,54 @@ function applyFilters() {
   activeFilters.value = [...pendingFilters.value]
   filtersOpen.value = false
 }
+function catalogState() {
+  return { selectedCharacter: selectedCharacter.value, selectedIllustration: selectedIllustration.value, selectedAccessory: selectedAccessory.value, activeSpineSet: activeSpineSet.value, activeCatalogMode: activeCatalogMode.value, selectedAnimation: selectedAnimation.value, selectedSkin: selectedSkin.value, availableAnimations: [...availableAnimations.value], availableSkins: [...availableSkins.value], availableLayers: [...availableLayers.value], layerVisibility: { ...layerVisibility.value }, search: search.value, activeFilters: [...activeFilters.value], caseSensitive: caseSensitive.value, sortBy: sortBy.value }
+}
+function applyPreviewLayerVisibility(previousVisibility = null) {
+  if (!spinePreviewRef.value || !availableLayers.value.length) return
+  const changedLayers = availableLayers.value.filter((name) => previousVisibility === null || previousVisibility[name] !== layerVisibility.value[name])
+  if (!changedLayers.length) return
+  if (previousVisibility === null || changedLayers.length > availableLayers.value.length / 2) {
+    const allVisible = availableLayers.value.every((name) => layerVisibility.value[name] !== false)
+    const allHidden = availableLayers.value.every((name) => layerVisibility.value[name] === false)
+    if (allVisible || allHidden) {
+      spinePreviewRef.value.setAllLayersVisible?.(allVisible, availableLayers.value)
+      return
+    }
+  }
+  changedLayers.forEach((name) => spinePreviewRef.value.setLayerVisible?.(name, layerVisibility.value[name] !== false))
+}
+function applyCatalogState(state) {
+  if (!state || typeof state !== 'object') return
+  const previousLayerVisibility = { ...layerVisibility.value }
+  applyingCatalogState = true
+  Object.entries(state).forEach(([key, value]) => { if (key in { selectedCharacter, selectedIllustration, selectedAccessory, activeSpineSet, activeCatalogMode, selectedAnimation, selectedSkin, availableAnimations, availableSkins, availableLayers, layerVisibility, search, activeFilters, caseSensitive, sortBy }) { const target = { selectedCharacter, selectedIllustration, selectedAccessory, activeSpineSet, activeCatalogMode, selectedAnimation, selectedSkin, availableAnimations, availableSkins, availableLayers, layerVisibility, search, activeFilters, caseSensitive, sortBy }[key]; target.value = value } })
+  window.setTimeout(() => { applyPreviewLayerVisibility(previousLayerVisibility); applyingCatalogState = false }, 0)
+}
+function broadcastCatalogState() {
+  if (applyingCatalogState) return
+  const state = catalogState()
+  const serializedState = JSON.stringify(state)
+  if (serializedState === lastCatalogStateMessage) return
+  lastCatalogStateMessage = serializedState
+  const message = { type: 'catalog-state', state }
+  catalogChannel?.postMessage(message)
+  if (isCatalogPopout) window.opener?.postMessage(message, '*')
+  else catalogPopoutWindow?.postMessage(message, '*')
+  try { window.localStorage.setItem(catalogSessionKey, JSON.stringify(message)) } catch { }
+}
+function openCatalogPopout() {
+  const url = new URL(window.location.href)
+  url.searchParams.set('catalog-popout', '1')
+  if (catalogPopoutWindow && !catalogPopoutWindow.closed) {
+    catalogPopoutWindow.location.href = url.href
+    catalogPopoutWindow.focus()
+    broadcastCatalogState()
+    return
+  }
+  catalogPopoutWindow = window.open(url.href, 'brown-dust-2-catalog', 'popup,width=460,height=900,resizable=yes,scrollbars=yes')
+  broadcastCatalogState()
+}
 function resetFilters() {
   activeFilters.value = []
   pendingFilters.value = []
@@ -542,18 +597,19 @@ function onSkins(names, initialSkin = '') {
 function onLayers(names) {
   availableLayers.value = [...new Set((names || []).filter(Boolean))].sort((a, b) => a.localeCompare(b))
   layerVisibility.value = Object.fromEntries(availableLayers.value.map((name) => [name, true]))
+  applyPreviewLayerVisibility()
 }
 function toggleLayer(name) {
-  if (!availableLayers.value.includes(name) || !spinePreviewRef.value) return
+  if (!availableLayers.value.includes(name)) return
   const visible = layerVisibility.value[name] === false
   layerVisibility.value = { ...layerVisibility.value, [name]: visible }
-  spinePreviewRef.value.setLayerVisible(name, visible)
+  spinePreviewRef.value?.setLayerVisible?.(name, visible)
 }
 function setAllLayers(visible) {
   const next = { ...layerVisibility.value }
   availableLayers.value.forEach((name) => { next[name] = visible })
   layerVisibility.value = next
-  spinePreviewRef.value?.setAllLayersVisible?.(visible, availableLayers.value)
+  if (spinePreviewRef.value) spinePreviewRef.value.setAllLayersVisible?.(visible, availableLayers.value)
 }
 function onSpineError(message) {
   importError.value = message
@@ -589,7 +645,6 @@ async function exportAnimation(format) {
   }
 }
 function handleExportMenuOutside(event) {
-  if (!topbarOverflowRef.value?.contains(event.target)) { topbarMenuOpen.value = false; languageMenuOpen.value = false }
   if (filtersOpen.value && !filtersAreaRef.value?.contains(event.target)) filtersOpen.value = false
   if (!exportMenuRef.value?.contains(event.target)) exportMenuOpen.value = false
   if (!cameraMenuRef.value?.contains(event.target)) cameraMenuOpen.value = false
@@ -698,6 +753,25 @@ onMounted(() => {
   syncCouponRoute()
   document.addEventListener('pointerdown', handleExportMenuOutside)
   document.addEventListener('fullscreenchange', syncFullscreenState)
+  const receiveCatalogMessage = (event) => {
+    if (event.storageArea && event.key === catalogSessionKey) { try { event = { data: JSON.parse(event.newValue || '{}') } } catch { return } }
+    if (event.data?.type === 'catalog-state') {
+      lastCatalogStateMessage = JSON.stringify(event.data.state)
+      applyCatalogState(event.data.state)
+    }
+    if (event.data?.type === 'catalog-request' && !isCatalogPopout) broadcastCatalogState()
+  }
+  catalogChannel?.addEventListener('message', receiveCatalogMessage)
+  window.addEventListener('message', receiveCatalogMessage)
+  if (isCatalogPopout) {
+    catalogChannel?.postMessage({ type: 'catalog-request' })
+    window.opener?.postMessage({ type: 'catalog-request' }, '*')
+  }
+  else {
+    try { const saved = JSON.parse(window.localStorage.getItem(catalogSessionKey) || 'null'); if (saved?.state) applyCatalogState(saved.state) } catch { }
+  }
+  window.addEventListener('storage', receiveCatalogMessage)
+  window.__catalogMessageHandler = receiveCatalogMessage
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleGlobalKeydown)
@@ -707,17 +781,21 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', scheduleFullscreenControlsHide)
   document.removeEventListener('pointermove', scheduleFullscreenControlsHide)
   clearFullscreenHideTimer()
+  catalogChannel?.close()
+  window.removeEventListener('storage', window.__catalogMessageHandler)
+  window.removeEventListener('message', window.__catalogMessageHandler)
   if (fullscreenFallback.value) {
     document.body.style.overflow = previousBodyOverflow
     document.documentElement.classList.remove('mobile-viewer-fullscreen')
   }
 })
+watch([selectedCharacter, selectedIllustration, selectedAccessory, activeSpineSet, activeCatalogMode, selectedAnimation, selectedSkin, availableAnimations, availableSkins, availableLayers, layerVisibility, search, activeFilters, caseSensitive, sortBy], broadcastCatalogState, { deep: true })
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :class="{ 'catalog-popout-shell': isCatalogPopout }">
     <main class="main-content">
-      <header class="topbar">
+      <header v-if="!isCatalogPopout" class="topbar">
         <button class="topbar-brand" type="button" :aria-label="t('Return to start')" @click="returnToStart"><img class="topbar-brand-avatar" :src="`${assetBaseUrl}justia-logo.webp`" alt="" /><span class="topbar-brand-copy"><span class="topbar-brand-game">BROWN DUST 2</span><span class="topbar-brand-viewer">L2D VIEWER</span></span></button>
         <nav class="top-actions" :aria-label="locale === 'ru' ? 'Сообщество' : 'Community'">
           <a class="topbar-action topbar-action-telegram" href="https://t.me/browndust_2" target="_blank" rel="noopener noreferrer"  :data-tooltip="t('Open Telegram channel')" :aria-label="t('Open Brown Dust 2 Telegram channel')"><img class="topbar-brand-icon topbar-brand-icon-telegram" src="https://telegram.org/img/t_logo.png" alt="" /></a>
@@ -727,16 +805,16 @@ onBeforeUnmount(() => {
       </header>
 
       <section v-if="activeTab === 'viewer'" class="page viewer-page">
-        <div class="viewer-heading">
+         <div v-if="!isCatalogPopout" class="viewer-heading">
           <div><div class="eyebrow">BROWN DUST II · {{ activeSpineSet === 'illustration' ? t('ILLUSTRATION LAB') : activeSpineSet === 'accessories' ? t('ACCESSORY LAB') : t('CHARACTER LAB') }}</div><h1>{{ selectedCharacterName }}<span class="heading-period">.</span></h1><p>{{ activeSpineSet === 'illustration' ? t('Special illustrations · Spine animation') : activeSpineSet === 'accessories' ? t('Accessories · Spine animation') : (selectedCharacterData.costumeName ? selectedCharacterData.costumeName + ' · ' : '') + (/^\d+$/.test(selectedCharacter) ? selectedCharacter + ' · ' : '') + (activeSpineSet === 'character' ? t('Standard animations') : activeSpineSet === 'ultimate' ? t('Ultimate animation') : t('Fated Guest')) }}</p></div>
-          <div class="viewer-heading-actions"><span class="gallery-count">{{ activeSpineSet === 'illustration' ? countLabel(illustSpecialRegistry.length, 'ILLUSTRATIONS') : activeSpineSet === 'accessories' ? countLabel(accessoryRegistry.length, 'ITEMS') : countLabel(characters.length, 'CHARACTERS') }}</span><button class="button-secondary" @click="showImport = true"><Plus :size="15" /> {{ t('Import assets') }}</button></div>
+           <div class="viewer-heading-actions"><span class="gallery-count">{{ activeSpineSet === 'illustration' ? countLabel(illustSpecialRegistry.length, 'ILLUSTRATIONS') : activeSpineSet === 'accessories' ? countLabel(accessoryRegistry.length, 'ITEMS') : countLabel(characters.length, 'CHARACTERS') }}</span><button v-if="!isCatalogPopout" class="button-secondary" type="button" :title="t('Open catalog in a separate window')" @click="openCatalogPopout"><ExternalLink :size="15" /> {{ t('CHARACTER LIST') }} · {{ t('ANIMATION SET') }}</button><button class="button-secondary" @click="showImport = true"><Plus :size="15" /> {{ t('Import assets') }}</button></div>
         </div>
         <div class="studio-layout">
           <button v-if="mobilePanel" type="button" class="mobile-panel-backdrop" aria-label="Close panel" @click="mobilePanel = false"></button>
-          <aside class="catalog-panel" :class="{ 'mobile-panel-open': mobilePanel, 'mobile-show-characters': mobilePanel === 'characters', 'mobile-show-animations': mobilePanel === 'animations', 'mobile-show-layers': mobilePanel === 'layers' }">
-            <div class="mobile-catalog-header"><strong>{{ mobilePanel === 'characters' ? t('CHARACTER LIST') : mobilePanel === 'layers' ? t('LAYERS') : t('ANIMATION SET') }}</strong><button type="button" class="mobile-catalog-close" aria-label="Close" @click="mobilePanel = ''"><X :size="18" /></button></div>
+          <aside class="catalog-panel" :class="{ 'mobile-panel-open': isCatalogPopout || mobilePanel, 'mobile-show-characters': mobilePanel === 'characters', 'mobile-show-animations': mobilePanel === 'animations', 'mobile-show-layers': mobilePanel === 'layers' }">
+             <div class="mobile-catalog-header"><strong>{{ t('CHARACTER LIST') }} · {{ t('ANIMATION SET') }}</strong><button v-if="!isCatalogPopout" type="button" class="icon-button" :aria-label="t('Open catalog in a separate window')" :title="t('Open catalog in a separate window')" @click="openCatalogPopout"><ExternalLink :size="16" /></button><button v-if="isCatalogPopout" type="button" class="mobile-catalog-close" :aria-label="t('Close catalog window')" @click="window.close()"><X :size="18" /></button></div>
             <div ref="filtersAreaRef" class="catalog-search-row"><div class="catalog-search catalog-search-compact"><Search :size="16" /><input v-model="search" :placeholder="t(activeSpineSet === 'illustration' ? 'Search illustrations...' : 'Search...')" :aria-label="t(activeSpineSet === 'illustration' ? 'Search illustrations' : 'Search characters')" /><button v-if="search" class="clear-search" :data-tooltip="t('Clear search')" @click="search = ''"><X :size="14" /></button></div>
-            <button class="catalog-filter-trigger" :class="{ active: filtersOpen || activeFilters.length }"  :aria-label="t('Open filters')" :aria-expanded="filtersOpen" @click="openFilters"><SlidersHorizontal :size="15" /><span>{{ t('Filters') }}</span><i v-if="activeFilters.length">{{ activeFilters.length }}</i></button>
+            <button class="catalog-filter-trigger" :class="{ active: filtersOpen || activeFilters.length }"  :aria-label="t('Open filters')" :aria-expanded="filtersOpen" @click="openFilters"><SlidersHorizontal :size="15" /><span>{{ t('Filters') }}</span><i v-if="activeFilters.length">{{ activeFilters.length }}</i></button><button v-if="!isCatalogPopout" type="button" class="catalog-popout-trigger" :aria-label="t('Open catalog in a separate window')" :title="t('Open catalog in a separate window')" @click="openCatalogPopout"><ExternalLink :size="15" /></button>
             
             <div v-if="filtersOpen" class="catalog-filter-popover">
               <div class="catalog-filter-popover-head"><strong>{{ t('Filters & sorting') }}</strong></div>
@@ -810,7 +888,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </aside>
-          <section ref="stageRef" class="stage-panel" :class="{ 'controls-hidden': isFullscreen && fullscreenControlsHidden, 'mobile-fullscreen': fullscreenFallback }">
+           <section v-if="!isCatalogPopout" ref="stageRef" class="stage-panel" :class="{ 'controls-hidden': isFullscreen && fullscreenControlsHidden, 'mobile-fullscreen': fullscreenFallback }">
             <div class="panel-topline"><div class="panel-label"><span class="live-indicator"></span><span class="panel-costume-title">{{ activeCostumeTitle }}</span><span class="muted-tag" :class="activeSpineSet === 'character' ? 'tag-standard' : activeSpineSet === 'ultimate' ? 'tag-ultimate' : activeSpineSet === 'dating' ? 'tag-fg' : activeSpineSet === 'accessories' ? 'tag-accessory' : 'tag-standard'" :style="activeSpineSet === 'illustration' ? { color: '#f3d18a', borderColor: '#9d7b3f', background: '#3a2e19' } : null">{{ activeSpineSet === 'character' ? t('Standard').toUpperCase() : activeSpineSet === 'ultimate' ? t('Ultimate').toUpperCase() : activeSpineSet === 'dating' ? t('Fated Guest').toUpperCase() : activeSpineSet === 'accessories' ? t('Accessories').toUpperCase() : t('Special Illustrations').toUpperCase() }}</span></div><div class="stage-actions"><span class="zoom-readout desktop-zoom-readout">{{ previewScale }}%</span><button class="icon-button desktop-zoom-button" :data-tooltip="t('Reset position and zoom')" :aria-label="t('Reset position and zoom')" @click="spinePreviewRef?.resetView?.()"><RotateCcw :size="15" /></button><button class="icon-button desktop-zoom-button" :aria-label="t('Zoom out')" @click="spinePreviewRef?.zoomOut?.()"><Minus :size="15" /></button><button class="icon-button desktop-zoom-button" :aria-label="t('Zoom in')" @click="spinePreviewRef?.zoomIn?.()"><Plus :size="15" /></button><button class="icon-button mobile-camera-reset" :aria-label="t('Reset position and zoom')" @click="spinePreviewRef?.resetView?.()"><RotateCcw :size="15" /></button><button v-if="fullscreenFallback" type="button" class="icon-button mobile-fullscreen-exit" :aria-label="t('Exit Full Screen')" :title="t('Exit Full Screen')" @click="exitMobileFullscreen"><X :size="20" /></button></div></div>
             <div class="stage stage-large" :class="selectedCharacterName.toLowerCase()" >
               <div class="stage-grid"></div><div class="orb orb-one"></div><div class="orb orb-two"></div>
@@ -951,4 +1029,14 @@ onBeforeUnmount(() => {
 .panel-label .muted-tag.tag-accessory { color:#ff8ba8; border-color:#a94463; background:#5b2036; }
 .panel-label .muted-tag.tag-accessory::before { background:#ff8ba8; box-shadow:0 0 5px #ff8ba866; }
 .coupon-status { white-space: normal; overflow-wrap: anywhere; text-align: right; }
+.catalog-popout-trigger { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 38px; width: 38px; height: 38px; padding: 0; border: 1px solid #393343; border-radius: 7px; background: #1d1b25; color: #bca9d8; cursor: pointer; }
+.catalog-popout-trigger:hover { border-color: #8d6ab5; background: #282238; color: #f0e7ff; }
+.catalog-popout-shell { min-height: 100vh; }
+.catalog-popout-shell .main-content { position: relative; z-index: 1; padding: 0; pointer-events: auto !important; }
+.catalog-popout-shell .viewer-page { position: relative; z-index: 1; padding: 0; pointer-events: auto !important; }
+.catalog-popout-shell .studio-layout { position: relative; z-index: 1; display: block; min-height: 100vh; pointer-events: auto !important; }
+.catalog-popout-shell .mobile-panel-backdrop { display: none !important; pointer-events: none !important; }
+.catalog-popout-shell .catalog-panel { display: flex !important; position: relative !important; inset: auto !important; z-index: 1000 !important; width: 100%; max-width: none; min-height: 100vh; max-height: none; border: 0; border-radius: 0; pointer-events: auto !important; }
+.catalog-popout-shell .catalog-panel * { pointer-events: auto !important; }
+.catalog-popout-shell .mobile-catalog-header { display: flex; }
 </style>
